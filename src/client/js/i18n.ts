@@ -29,6 +29,9 @@ const EN: Record<string, string> = {
   '停止请求已发送，等待原应用确认': 'Stop requested; waiting for the desktop app to confirm.',
   '上次送达尚未确认，请核对总览或原会话，不要重复发送': 'Delivery is unconfirmed. Check the overview or original chat before sending again.',
   '请先选择一个已有聊天': 'Choose an existing chat',
+  '工作台默认模型': 'Workbench default model', '跟随桌面端默认': 'Follow desktop default', '模型默认': 'Model default',
+  '{name} 默认模型': '{name} default model', '{name} 默认推理强度': '{name} default reasoning effort',
+  '仅作用于从工作台发出的任务，不修改原桌面应用的默认设置；每次发送前仍可在输入框下方临时切换。': "Applies only to tasks sent from the workbench without changing each desktop app's own default; you can still override per chat in the composer.",
   '正在从桌面版读这张卡片的按钮…': "Reading this card's buttons from the desktop app…",
   // time and usage
   '今天': 'Today', '昨天': 'Yesterday', '{days}天': '{days}d', '每周': 'Weekly', '小时': 'hr', '5 小时': '5 hr',

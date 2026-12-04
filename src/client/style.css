@@ -2046,6 +2046,11 @@ dialog::backdrop { background: rgb(0 0 0 / .42); }
 .setting-group.is-stacked { display: block; }
 .setting-group.is-stacked legend { float: none; margin-bottom: 10px; }
 .setting-group.is-stacked + .setting-group { border-top: 1px solid var(--border); padding-top: 14px; }
+.default-model-list { display: flex; flex-direction: column; gap: 10px; }
+.default-model-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.default-model-agent { font-size: 13px; font-weight: 500; color: var(--text); }
+.default-model-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.setting-group.is-stacked .setting-note { text-align: left; margin-top: 10px; }
 .text-button { margin-top: 8px; padding: 4px 2px; font-size: 12.5px; color: var(--muted); }
 .text-button:hover { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
 

@@ -71,3 +71,27 @@ test('quota requests share in-flight reads, cache results, and isolate unsupport
   const [first, second] = await Promise.all([service.all(), service.all()]);
   await service.all(); assert.equal(calls, 1); assert.deepEqual(first, second); assert.equal(first['b']?.available, false);
 });
+test('workbench default model and reasoning effort persist per engine and yield to per-chat overrides', async () => {
+  const { EngineDefaults, resolveModelPicks } = await import('../src/client/js/navigation.js');
+  const local = storage();
+  const defaults = new EngineDefaults(local);
+  defaults.set('codex', { model: 'gpt-6.2-sol', effort: 'high' });
+  defaults.set('antigravity', { model: 'pro' });
+  const restored = new EngineDefaults(local);
+  assert.deepEqual(restored.get('codex'), { model: 'gpt-6.2-sol', effort: 'high' });
+  assert.deepEqual(restored.get('antigravity'), { model: 'pro' });
+  const models = [
+    { id: 'gpt-6.2-sol', reasoningEfforts: ['low', 'medium', 'high', 'ultra'] },
+    { id: 'gpt-6.2-astra', reasoningEfforts: ['medium', 'ultra'] },
+  ];
+  // Uses workbench default when the chat draft has no explicit pick.
+  assert.deepEqual(resolveModelPicks(undefined, restored.get('codex'), models), { model: 'gpt-6.2-sol', effort: 'high', pickedModel: true, pickedEffort: true });
+  // Per-chat manual pick overrides workbench default and drops incompatible default effort.
+  assert.deepEqual(resolveModelPicks({ model: 'gpt-6.2-astra' }, restored.get('codex'), models), { model: 'gpt-6.2-astra', effort: '', pickedModel: true, pickedEffort: false });
+  assert.deepEqual(resolveModelPicks({ model: 'gpt-6.2-astra', effort: 'ultra' }, restored.get('codex'), models), { model: 'gpt-6.2-astra', effort: 'ultra', pickedModel: true, pickedEffort: true });
+  // Explicit switch back to desktop default overrides workbench default for that chat.
+  assert.deepEqual(resolveModelPicks({ desktop: true }, restored.get('codex'), models), { model: '', effort: '', pickedModel: true, pickedEffort: false });
+  // Clearing removes the stored entry.
+  restored.set('codex', {});
+  assert.deepEqual(new EngineDefaults(local).get('codex'), {});
+});

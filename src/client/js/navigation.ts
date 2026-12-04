@@ -1,5 +1,5 @@
 import { t, say } from './i18n.js';
-import type { ActivityEntry, Usage } from '../../shared/contract.js';
+import type { ActivityEntry, Model, Usage } from '../../shared/contract.js';
 
 export const viewKey = (engine: string, sessionId: string | null = null): string => JSON.stringify([engine, sessionId]);
 /** Whether a key (as viewKey writes it) is one of this engine's views. */
@@ -14,7 +14,49 @@ function read<T>(storage: StoreLike | null | undefined, key: string, fallback: T
 /** An uploaded file (POST /api/upload answers with these: no local path, the server finds it by `filename`), or the part of one a test gives. */
 /** `reference`: the attachment is another chat the console wrote out (the composer's "+"), drawn as a card naming it. */
 export interface DraftAttachment { filename: string; originalname?: string; mimetype?: string; size?: number; url?: string; reference?: { agent: string; title: string; turns: number; tokens: number } }
-export interface Draft { text: string; attachments: DraftAttachment[]; model?: string; effort?: string; picks?: { model?: string; effort?: string }; selectionStart?: number | null; selectionEnd?: number | null }
+export interface Draft { text: string; attachments: DraftAttachment[]; model?: string; effort?: string; picks?: { model?: string; effort?: string; desktop?: boolean }; selectionStart?: number | null; selectionEnd?: number | null }
+export interface EngineDefault { model?: string; effort?: string }
+
+export class EngineDefaults {
+  storage: StoreLike | null | undefined;
+  key = 'desktop-bridge:engine-defaults:v1';
+  entries: Record<string, EngineDefault>;
+  constructor(storage?: StoreLike | null) {
+    this.storage = storage;
+    const saved = read<Record<string, unknown>>(storage, this.key, {});
+    this.entries = {};
+    for (const [engine, value] of Object.entries(saved)) {
+      if (!value || typeof value !== 'object') continue;
+      const model = typeof (value as Record<string, unknown>).model === 'string' ? String((value as Record<string, unknown>).model).trim() : '';
+      const effort = typeof (value as Record<string, unknown>).effort === 'string' ? String((value as Record<string, unknown>).effort).trim() : '';
+      if (model || effort) this.entries[engine] = { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+    }
+  }
+  get(engine: string): EngineDefault { return { ...(this.entries[engine] || {}) }; }
+  set(engine: string, value: EngineDefault): void {
+    const model = value.model?.trim() || '', effort = value.effort?.trim() || '';
+    if (model || effort) this.entries[engine] = { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+    else delete this.entries[engine];
+    try { this.storage?.setItem(this.key, JSON.stringify(this.entries)); } catch {}
+  }
+}
+
+export function resolveModelPicks(
+  draftPicks: Draft['picks'] | undefined,
+  engineDefault: EngineDefault | undefined,
+  models: ReadonlyArray<Pick<Model, 'id' | 'reasoningEfforts'>>,
+): { model: string; effort: string; pickedModel: boolean; pickedEffort: boolean } {
+  if (draftPicks?.desktop) return { model: '', effort: '', pickedModel: true, pickedEffort: false };
+  const hasModel = (id: string | undefined) => !!id && models.some(item => item.id === id);
+  const model = hasModel(draftPicks?.model) ? draftPicks!.model!
+    : hasModel(engineDefault?.model) ? engineDefault!.model!
+    : '';
+  const efforts = models.find(item => item.id === model)?.reasoningEfforts || [];
+  const effort = draftPicks?.effort && efforts.includes(draftPicks.effort) ? draftPicks.effort
+    : engineDefault?.effort && efforts.includes(engineDefault.effort) ? engineDefault.effort
+    : '';
+  return { model, effort, pickedModel: !!model, pickedEffort: !!effort };
+}
 
 export class DraftBook {
   storage: StoreLike | null | undefined; key = 'desktop-bridge:drafts:v1'; entries: Map<string, Draft>;

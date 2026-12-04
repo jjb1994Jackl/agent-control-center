@@ -4,7 +4,7 @@ import 'katex/dist/katex.min.css';
 import './style.css';
 import './kit/kit.css';
 import { t, say, locale, language, translateDocument } from './js/i18n.js';
-import { DraftBook, ReadMarkers, viewKey, isViewOf, preferredSession, quotaLabel } from './js/navigation.js';
+import { DraftBook, EngineDefaults, ReadMarkers, viewKey, isViewOf, preferredSession, quotaLabel, resolveModelPicks } from './js/navigation.js';
 import { createStore } from './js/store.js';
 import { request, answer, connect, sessionUrl, type RequestOptions } from './js/api.js';
 import { nativeDictation, browserDictation, VoiceUnavailable } from './js/dictation.js';
@@ -202,6 +202,7 @@ const newChoices = () => { const spaces = spacesOf(engine()), home = homeSpace(s
 const followSpace = (id: string, session: PageSession | null) => { const spaces = spacesOf(engine(id)); if (spaces.length && session && !isInSpace(session, spaces, spaceId(id))) sidePrefs.setSpace(id, spaceOfItem(session, spaces)); };
 // Where each engine's next new chat starts (a project's folder; '' = the engine's default folder).
 // What this page saved: engine → { cwd }.
+const engineDefaults = new EngineDefaults(storageFor('localStorage'));
 const newTargets: Record<string, { cwd: string }> = (() => { try { return JSON.parse(storageFor('localStorage')?.getItem('desktop-bridge:new-targets') || '{}') || {}; } catch { return {}; } })();
 // Only what the person picked here goes with the message. A menu the page filled in by itself
 // (showing the session's desktop setting) sends nothing, so the desktop keeps whatever it has
@@ -450,19 +451,21 @@ const listGrowth = new IntersectionObserver(entries => {
 }, { root: $('session-list'), rootMargin: '0px 0px 240px 0px' });
 function saveDraft() {
   if (!state.engine) return;
-  drafts.set(currentKey(), { text: $('prompt').value, attachments: state.attachments, picks: { model: picked('model') || '', effort: picked('effort') || '' }, selectionStart: $('prompt').selectionStart, selectionEnd: $('prompt').selectionEnd });
+  const desktop = !!($('model').dataset.picked && !$('model').value);
+  drafts.set(currentKey(), { text: $('prompt').value, attachments: state.attachments, picks: { model: picked('model') || '', effort: picked('effort') || '', ...(desktop ? { desktop: true } : {}) }, selectionStart: $('prompt').selectionStart, selectionEnd: $('prompt').selectionEnd });
 }
 function restoreDraft() {
   const draft = drafts.get(currentKey());
   $('prompt').value = draft.text || ''; state.attachments = draft.attachments || [];
-  // Picks belong to the chat they were made in; only a person's own picks come back with the draft.
-  const picks = draft.picks || {};
+  // Per-chat picks override workbench defaults, which in turn fall back to the desktop default.
+  const resolved = resolveModelPicks(draft.picks, engineDefaults.get(state.engine), state.models[state.engine] || []);
   if (restoredKey !== currentKey()) { restoredKey = currentKey(); delete $('permission').dataset.picked; }
   delete $('model').dataset.picked; delete $('effort').dataset.picked;
   $('model').value = ''; renderModels();
-  if (picks.model && [...$('model').options].some(option => option.value === picks.model)) { $('model').value = picks.model; $('model').dataset.picked = '1'; }
+  if (resolved.model) { $('model').value = resolved.model; $('model').dataset.picked = '1'; }
+  else if (resolved.pickedModel) { $('model').dataset.picked = '1'; }
   renderEffort();
-  if (picks.effort && [...$('effort').options].some(option => option.value === picks.effort)) { $('effort').value = picks.effort; $('effort').dataset.picked = '1'; }
+  if (resolved.effort) { $('effort').value = resolved.effort; $('effort').dataset.picked = '1'; }
   $('prompt').style.height = 'auto'; $('prompt').style.height = `${Math.min(200, $('prompt').scrollHeight)}px`;
   if (draft.selectionStart != null) $('prompt').setSelectionRange(draft.selectionStart, draft.selectionEnd ?? draft.selectionStart);
   renderAttachments();
@@ -1702,7 +1705,7 @@ async function applyEngines(given?: EnginesResponse): Promise<void> {
   if (!added.length) return;
   // The agents that came: their chats, whether their desktop answers, their models and quota.
   await loadLists(); loadUsage();
-  if (added.some(item => item.id === state.engine)) { renderModels(); renderHeader(); renderControls(); }
+  if (added.some(item => item.id === state.engine)) { restoreDraft(); renderHeader(); renderControls(); chatKit?.sync(); }
   renderDock(); renderAgents();
   // The first agent to be switched on opens where the person left it, as the page does when it loads.
   if (first && engine(state.engine) && !state.session && !$('prompt').value.trim()) await switchEngine(state.engine);
@@ -1906,10 +1909,34 @@ function renderSettings() {
   // Which agents are on is the console's first setting: the same switches as the rail's "+".
   const takesFocus = anyTakesFocus();
   const agentsGroup = `<fieldset class="setting-group is-stacked"><legend>Agent</legend><div id="settings-agents">${agentsMarkup(true)}</div><button type="button" class="text-button" data-open-onboard>${t('接入其他桌面 AI…')}</button>${takesFocus ? `<button type="button" class="text-button" data-open-focus>${t('在 Windows 上代发消息时会短暂拿走焦点…')}</button>` : ''}</fieldset>`;
-  $('settings-content').innerHTML = agentsGroup + avatarRow + SETTINGS.map(item => `<fieldset class="setting-group"><legend>${escape(item.title)}</legend>${control(item)}${item.note?.() ? `<p class="field-help setting-note">${escape(item.note())}</p>` : ''}</fieldset>`).join('') + '<fieldset class="setting-group" id="settings-voice"></fieldset>';
+  const defaultsGroup = '<fieldset class="setting-group is-stacked" id="settings-default-models"></fieldset>';
+  $('settings-content').innerHTML = agentsGroup + defaultsGroup + avatarRow + SETTINGS.map(item => `<fieldset class="setting-group"><legend>${escape(item.title)}</legend>${control(item)}${item.note?.() ? `<p class="field-help setting-note">${escape(item.note())}</p>` : ''}</fieldset>`).join('') + '<fieldset class="setting-group" id="settings-voice"></fieldset>';
+  renderDefaultModelsSetting();
   renderVoiceSetting();
   for (const select of $('settings-content').querySelectorAll('select')) enhanceSelect(select, { variant: 'field' });
   hydrateIcons($('settings-content'));
+}
+function renderDefaultModelsSetting() {
+  const group = find($('settings-content'), '#settings-default-models');
+  if (!group) return;
+  const configurable = state.engines.filter(item => item.capabilities.models !== false && (state.models[item.id] || []).length > 0);
+  if (!configurable.length) { group.hidden = true; group.innerHTML = ''; return; }
+  group.hidden = false;
+  const rows = configurable.map(item => {
+    const models = state.models[item.id] || [];
+    const saved = engineDefaults.get(item.id);
+    const chosenModel = models.some(m => m.id === saved.model) ? saved.model || '' : '';
+    const modelObj = models.find(m => m.id === chosenModel);
+    const efforts = item.capabilities.reasoning && modelObj?.reasoningEfforts?.length ? modelObj.reasoningEfforts : [];
+    const chosenEffort = efforts.includes(saved.effort || '') ? saved.effort || '' : '';
+    const modelSelect = `<select class="subtle-select" data-default-model="${escape(item.id)}" aria-label="${escape(t('{name} 默认模型', { name: item.label }))}"><option value="">${escape(t('跟随桌面端默认'))}</option>${models.map(m => `<option value="${escape(m.id)}"${m.id === chosenModel ? ' selected' : ''}>${escape(m.name)}</option>`).join('')}</select>`;
+    const effortSelect = efforts.length
+      ? `<select class="subtle-select" data-default-effort="${escape(item.id)}" aria-label="${escape(t('{name} 默认推理强度', { name: item.label }))}"><option value="">${escape(t('模型默认'))}</option>${efforts.map(e => `<option value="${escape(e)}"${e === chosenEffort ? ' selected' : ''}>${escape(e)}</option>`).join('')}</select>`
+      : '';
+    return `<div class="default-model-row"><span class="default-model-agent">${escape(item.label)}</span><div class="default-model-controls">${modelSelect}${effortSelect}</div></div>`;
+  }).join('');
+  group.innerHTML = `<legend>${t('工作台默认模型')}</legend><div class="default-model-list">${rows}</div><p class="field-help setting-note">${t('仅作用于从工作台发出的任务，不修改原桌面应用的默认设置；每次发送前仍可在输入框下方临时切换。')}</p>`;
+  for (const select of group.querySelectorAll('select')) enhanceSelect(select, { variant: 'field' });
 }
 // Which speech-to-text the microphone uses: "automatic" (the order of shared/dictation.ts), one
 // agent's own service first, or the browser's recognizer. The line under it says what that comes to now.
@@ -1943,6 +1970,23 @@ $('settings-content').addEventListener('click', event => {
   if (choice && changeSetting(data(choice, 'setting'), data(choice, 'value'))) { renderSettings(); find($('settings-content'), `[data-setting="${choice.dataset['setting']}"][aria-checked="true"]`)?.focus(); }
 });
 $('settings-content').addEventListener('change', event => {
+  const defaultModel = closest(event.target, '[data-default-model]', HTMLSelectElement);
+  if (defaultModel) {
+    const id = data(defaultModel, 'defaultModel'), model = defaultModel.value;
+    const prev = engineDefaults.get(id), efforts = (state.models[id] || []).find(m => m.id === model)?.reasoningEfforts || [];
+    engineDefaults.set(id, { model, effort: model && prev.effort && efforts.includes(prev.effort) ? prev.effort : '' });
+    renderDefaultModelsSetting();
+    if (state.engine === id) { restoreDraft(); renderControls(); chatKit?.sync(); }
+    return;
+  }
+  const defaultEffort = closest(event.target, '[data-default-effort]', HTMLSelectElement);
+  if (defaultEffort) {
+    const id = data(defaultEffort, 'defaultEffort'), prev = engineDefaults.get(id);
+    engineDefaults.set(id, { model: prev.model, effort: defaultEffort.value });
+    renderDefaultModelsSetting();
+    if (state.engine === id) { restoreDraft(); renderControls(); chatKit?.sync(); }
+    return;
+  }
   const voice = closest(event.target, '[data-voice-select]', HTMLSelectElement);
   if (voice) { pickVoice(voice.value); renderVoiceSetting(); return; }
   const select = closest(event.target, '[data-setting-select]', HTMLSelectElement); if (select) changeSetting(data(select, 'settingSelect'), select.value);
