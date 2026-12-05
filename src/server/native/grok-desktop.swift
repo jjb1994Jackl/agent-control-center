@@ -60,14 +60,61 @@ func grokEnsureSidebar() -> Bool {
   stale()
   return until(1.8, { find("grokSidebar") != nil })
 }
+func grokClickElement(_ element: AXUIElement) {
+  guard let posVal = attr(element, "AXPosition"), let sizeVal = attr(element, "AXSize") else { return }
+  var pt = CGPoint.zero, sz = CGSize.zero
+  guard AXValueGetValue(posVal as! AXValue, .cgPoint, &pt),
+        AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz),
+        sz.width > 4, sz.height > 4 else { return }
+  let center = CGPoint(x: pt.x + sz.width / 2, y: pt.y + sz.height / 2)
+  let saved = CGEvent(source: nil)?.location
+  if let src = CGEventSource(stateID: .hidSystemState) {
+    CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: center, mouseButton: .left)?.post(tap: .cghidEventTap)
+    usleep(35_000)
+    CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: center, mouseButton: .left)?.post(tap: .cghidEventTap)
+    if let saved {
+      usleep(20_000)
+      CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: saved, mouseButton: .left)?.post(tap: .cghidEventTap)
+    }
+    stale()
+  }
+}
 func grokOpen(_ title: String, activate: Bool) -> Bool {
   if activate { _ = grokEnsureSidebar() }
   let matches = grokSidebarRows().filter { $0.title == title }
   guard matches.count == 1, let match = matches.first else { return false }
   if grokChatDrawn(title) { return true }
-  guard activate, act(match.row, kAXPressAction as String) == .success else { return false }
-  guard until(5, { grokChatDrawn(title) }) else { return false }
+  guard activate else { return false }
+  // 1) Try silent background switch first (scroll row into view + AXPress).
+  _ = act(match.row, "AXScrollToVisible")
+  stale()
+  if let fresh = grokSidebarRows().first(where: { $0.title == title }) {
+    _ = act(fresh.row, kAXPressAction as String)
+  }
+  if until(1.4, { grokChatDrawn(title) }) {
+    wait(0.2)
+    return grokChatDrawn(title)
+  }
+  // 2) Fallback: Electron/Chromium often defers sidebar clicks or AX paint while unfocused in background.
+  //    Briefly activate Grok Bot and restore the user's frontmost app via beforeExit.
+  if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != app.processIdentifier, beforeExit == nil {
+    beforeExit = { front.activate(options: []); return nil }
+  }
+  app.activate(options: [.activateIgnoringOtherApps])
   wait(0.25)
+  if grokChatDrawn(title) { return true }
+  if let fresh = grokSidebarRows().first(where: { $0.title == title }) {
+    _ = act(fresh.row, "AXScrollToVisible")
+    wait(0.1)
+    _ = act(fresh.row, kAXPressAction as String)
+    if !until(1.6, { grokChatDrawn(title) }) {
+      if let again = grokSidebarRows().first(where: { $0.title == title }) {
+        grokClickElement(again.row)
+      }
+    }
+  }
+  guard until(3.5, { grokChatDrawn(title) }) else { return false }
+  wait(0.2)
   return grokChatDrawn(title)
 }
 func grokIsWorkingText(_ text: String) -> Bool {
@@ -241,8 +288,13 @@ case "grok-chat-send":
   struct GrokSendInput: Decodable { let title: String; let prompt: String }
   guard let raw = stdinText().data(using: .utf8), let input = try? JSONDecoder().decode(GrokSendInput.self, from: raw),
         !input.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { fail("input", "缺少任务内容") }
-  guard grokOpen(input.title, activate: true), !grokOffline() else {
-    fail("wrong_chat", "无法确认所选 Grok 会话在线，消息未发出")
+  guard grokOpen(input.title, activate: true), until(3.0, { !grokOffline() }) else {
+    out([
+      "ok": false,
+      "code": "wrong_chat",
+      "error": "无法确认所选 Grok 会话在线，消息未发出",
+      "diag": ["target": input.title, "current": grokCurrent(), "offline": grokOffline(), "onScreen": onScreen()],
+    ])
   }
   guard let box = find("grokComposer"), !holdsText(box) else {
     fail("draft_exists", "Grok 原应用有未发送的草稿，消息未发出")
