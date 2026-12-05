@@ -6,7 +6,8 @@ import './kit/kit.css';
 import { t, say, locale, language, translateDocument } from './js/i18n.js';
 import { DraftBook, EngineDefaults, ReadMarkers, viewKey, isViewOf, preferredSession, quotaLabel, resolveModelPicks } from './js/navigation.js';
 import { createStore } from './js/store.js';
-import { request, answer, connect, sessionUrl, type RequestOptions } from './js/api.js';
+import { followEvents, type StreamConnection } from './js/event-stream.js';
+import { request, answer, followSession, sessionUrl, type RequestOptions, type StreamReady } from './js/api.js';
 import { nativeDictation, browserDictation, VoiceUnavailable } from './js/dictation.js';
 import { dictationOrder, AUTO_VOICE, BROWSER_VOICE } from '../shared/dictation.js';
 import { escape, icon, hydrateIcons, registerRenderer, renderers, markdown, character, quotaMeter, quotaCard, speechLine, windowName, onRenderers, needRenderer } from './js/renderers.js';
@@ -148,13 +149,13 @@ interface CachedView { session: PageSession | null; store: ConversationStore; no
 interface Dictating { session: DictationSession; owner: string; stopping: boolean; label: string }
 interface AppState {
   projectDir: string; notices: ActivityNotice[]; httpsPort: number | null; voice: DictationInfo; dictation: Dictating | null;
-  activity: ActivityEntry[]; usage: Record<string, Usage>; usageLoaded: boolean; overview: EventSource | null; lastSessions: Record<string, string>;
+  activity: ActivityEntry[]; usage: Record<string, Usage>; usageLoaded: boolean; overview: StreamConnection | null; lastSessions: Record<string, string>;
   controller: AbortController | null; motion: Animation | null; refreshing: boolean; engines: EngineManifest[];
   /** Every agent the console knows, switched on (it is in `engines` then) or off. */
   agents: AgentEntry[];
   /** Each engine's chats as listed, plus a chat just created here (only some fields known yet). */
   sessions: Record<string, PageSession[]>; projects: Record<string, Project[]>; models: Record<string, Model[]>; statuses: Record<string, EngineStatus>;
-  engine: string; session: PageSession | null; store: ConversationStore; stream: EventSource | null; view: number;
+  engine: string; session: PageSession | null; store: ConversationStore; stream: StreamConnection | null; view: number;
   loading: boolean; submitting: boolean; creating: boolean; uploading: number; attachments: DraftAttachment[];
   follow: boolean; dirty: boolean; ready: boolean; defaultCwd: string; refreshErrors: Record<string, string>;
   /** Set once the manifest is read (undefined before, as it always was). */
@@ -489,12 +490,25 @@ async function loadUsage() {
   try { state.usage = await request('/api/usage'); state.usageLoaded = true; renderDock(); if ($('usage-dialog').open) renderUsage(); }
   catch { state.usageLoaded = true; renderDock(); }
 }
+let pageActive = true, sessionInterrupted = false, overviewInterrupted = false;
 function connectOverview() {
   state.overview?.close();
-  const source = new EventSource('/api/activity/events'); state.overview = source;
-  source.addEventListener('activity', event => { const snapshot = JSON.parse(event.data); state.activity = snapshot.sessions || []; state.notices = snapshot.notices || []; markCurrentRead(); renderDock(); renderSessionList(); });
-  // An agent was switched on or off (here or on another page): the rail and the lists follow.
-  source.addEventListener('engines', () => { void syncEngines(); });
+  if (!pageActive) return;
+  state.overview = followEvents(() => '/api/activity/events', {
+    activity(event) {
+      const snapshot = JSON.parse(event.data);
+      state.activity = snapshot.sessions || []; state.notices = snapshot.notices || [];
+      markCurrentRead(); renderDock(); renderSessionList();
+    },
+    engines() { void syncEngines().catch(() => {}); },
+  }, {
+    interrupted() { overviewInterrupted = true; renderControls(); },
+    opened(reconnected) {
+      overviewInterrupted = false; renderControls();
+      // The first activity snapshot is fresh. Engine changes are separate, non-replayed events.
+      if (reconnected) void syncEngines().catch(() => {});
+    },
+  });
 }
 function renderHeader() {
   // Skins scope their CSS to html[data-engine="<id>"]; the dock and dialogs stay shared.
@@ -611,7 +625,8 @@ function renderControls() {
   // The effort and permission menus follow the mode too (they are rebuilt when it changes).
   if (capsOf().reasoning === false ? !$('effort').hidden : $('effort').hidden && $('effort').dataset.mode === 'off') renderEffort();
   if ((capsOf().permissions === false) !== ($('permission').dataset.mode === 'off')) renderPermissions();
-  setHTML($('run-state'), state.dictation ? `<span class="recording-dot" aria-hidden="true"></span>${state.dictation.stopping ? t('正在整理识别结果…') : `${t('正在听写 ·')} ${escape(source)} ${t('· 再点话筒结束，Esc 取消')}`}` : stopRequested ? t('正在停止…') : state.uploading ? t('正在上传附件…') : state.creating ? t('正在新建聊天…') : state.submitting ? t('正在发送…') : (active || desktopActive) ? `<span class="activity-spinner" aria-hidden="true"></span>${active?.approvals?.length ? t('等待操作批准') : active?.status === 'reconnecting' ? t('正在确认引擎状态') : t('正在执行')}${!canStop ? t(' · 请在桌面端停止任务') : ''}` : '');
+  const connectionHint = sessionInterrupted ? t('连接暂时中断，正在重连…') : !state.session && overviewInterrupted ? t('总览连接暂时中断，正在重连…') : '';
+  setHTML($('run-state'), connectionHint ? escape(connectionHint) : state.dictation ? `<span class="recording-dot" aria-hidden="true"></span>${state.dictation.stopping ? t('正在整理识别结果…') : `${t('正在听写 ·')} ${escape(source)} ${t('· 再点话筒结束，Esc 取消')}`}` : stopRequested ? t('正在停止…') : state.uploading ? t('正在上传附件…') : state.creating ? t('正在新建聊天…') : state.submitting ? t('正在发送…') : (active || desktopActive) ? `<span class="activity-spinner" aria-hidden="true"></span>${active?.approvals?.length ? t('等待操作批准') : active?.status === 'reconnecting' ? t('正在确认引擎状态') : t('正在执行')}${!canStop ? t(' · 请在桌面端停止任务') : ''}` : '');
   renderQueue();
   $('composer-context').textContent = state.session?.cwd ? `${t('工作目录 ·')} ${state.session.cwd.split(/[\\/]/).filter(Boolean).at(-1)}` : t('任务由 {name} 执行', { name: engine()?.label || t('桌面引擎') });
   $('new-chat').disabled = !state.engines.length || !!noNewReason();
@@ -803,21 +818,54 @@ function refreshSoon(): void {
   listsReading = true;
   refresh().catch(() => {}).finally(() => { listsReading = false; listsReadAt = Date.now(); });
 }
-function closeStream() { state.stream?.close(); state.stream = null; }
-function subscribe(view: number): void {
+let historyRetry: ReturnType<typeof setTimeout> | undefined;
+let recoverHistory: (() => void) | undefined;
+function closeStream() {
+  clearTimeout(historyRetry); historyRetry = undefined; recoverHistory = undefined;
+  state.stream?.close(); state.stream = null; sessionInterrupted = false;
+}
+function subscribe(view: number, onReady?: (data: StreamReady) => void): void {
   closeStream();
   const id = state.session?.id;
-  if (id === undefined) return; // only called with a chat open
-  state.stream = connect(state.engine, id, state.store.cursor, {
-    event(event) { if (view !== state.view || event.type === 'assistant.notice') return; if (event.type === 'queue.updated') { state.store.queue = event.data.items || []; state.store.queuePaused = !!event.data.paused; renderControls(); renderSessionList(); return; } if (event.type === 'desktop.queue') { if (state.session) state.session = { ...state.session, metadata: { ...state.session.metadata, desktopQueue: queueItems(event.data.items || []) } }; renderControls(); return; } if (event.type === 'session.snapshot') { state.store.reconcile(event.data); state.session = { id, ...state.session, ...event.data.session, sendBlocked: event.data.session?.sendBlocked ?? state.session?.sendBlocked ?? '' }; state.store.cursor = event.id; renderHeader(); renderControls(); } else state.store.apply(event); state.store.revision = (state.store.revision || 0) + 1; scheduleRender(); if (event.type.startsWith('approval.')) renderSessionList(); if (['run.completed', 'run.failed', 'run.interrupted'].includes(event.type)) refresh().catch(() => {}); },
-    ready(data) { if (view !== state.view) return; if (data.activeTurn) { state.store.restore(data.activeTurn); state.store.revision = (state.store.revision || 0) + 1; } state.store.cursor = data.cursor; renderControls(); scheduleRender(); },
-    reset() { if (view === state.view) { state.store.cursor = ''; selectSession(id, { force: true }); } },
-    // (Through setHTML, so the line goes when the controls are next drawn: on reconnecting, or when the chat is left.)
-    error() { if (view === state.view) setHTML($('run-state'), escape(t('连接暂时中断，正在重连…'))); },
+  if (!pageActive || id === undefined || view !== state.view) return;
+  state.stream = followSession(state.engine, id, () => state.store.cursor, {
+    event(event) {
+      if (view !== state.view) return;
+      state.store.cursor = event.id;
+      if (event.type === 'assistant.notice') return;
+      // A queue frame also supersedes an older HTTP snapshot being read for a cached view.
+      state.store.revision = (state.store.revision || 0) + 1;
+      if (event.type === 'queue.updated') {
+        state.store.queue = event.data.items || []; state.store.queuePaused = !!event.data.paused;
+        renderControls(); renderSessionList(); return;
+      }
+      if (event.type === 'desktop.queue') {
+        if (state.session) state.session = { ...state.session, metadata: { ...state.session.metadata, desktopQueue: queueItems(event.data.items || []) } };
+        renderControls(); return;
+      }
+      if (event.type === 'session.snapshot') {
+        state.store.reconcile(event.data);
+        state.session = { id, ...state.session, ...event.data.session, sendBlocked: event.data.session?.sendBlocked ?? state.session?.sendBlocked ?? '' };
+        renderHeader(); renderControls();
+      } else state.store.apply(event);
+      scheduleRender();
+      if (event.type.startsWith('approval.')) renderSessionList();
+      if (['run.completed', 'run.failed', 'run.interrupted'].includes(event.type)) refresh().catch(() => {});
+    },
+    ready(data) {
+      if (view !== state.view) return;
+      onReady?.(data);
+      if (data.activeTurn) state.store.restore(data.activeTurn);
+      state.store.cursor = data.cursor; renderControls(); scheduleRender();
+    },
+    reset() { if (view === state.view) { state.store.cursor = ''; void selectSession(id, { force: true, route: false }); } },
+  }, {
+    interrupted() { if (view === state.view) { sessionInterrupted = true; renderControls(); } },
+    opened() { if (view === state.view) { sessionInterrupted = false; renderControls(); } },
   });
 }
-async function selectSession(id: string, { engineId = state.engine, route = true, force = false } = {}): Promise<void> {
-  if (!engine(engineId)) return;
+async function selectSession(id: string, { engineId = state.engine, route = true, force = false, retryDelay = 1000 } = {}): Promise<void> {
+  if (!pageActive || !engine(engineId)) return;
   if (!force && state.engine === engineId && state.session?.id === id && !state.loading) { markCurrentRead(); renderDock(); return; }
   rememberView(); state.controller?.abort(); closeStream();
   const view = ++state.view, key = viewKey(engineId, id), cached = views.get(key);
@@ -836,23 +884,42 @@ async function selectSession(id: string, { engineId = state.engine, route = true
   if (cached && !cached.follow) $('conversation').scrollTop = cached.scrollTop;
   sidebar(!matchMedia('(max-width:767px)').matches); animateView();
   if (route) { const hash = `#${encodeURIComponent(engineId)}/${encodeURIComponent(id)}`; if (location.hash !== hash) historyPush(hash); }
-  if (cached) subscribe(view);
+  // A reset or restored page needs a fresh HTTP checkpoint before opening its replacement stream.
+  const liveWhileReading = !!cached && !force;
+  let latestReady: StreamReady | undefined;
+  if (liveWhileReading) subscribe(view, frame => { latestReady = frame; });
   const controller = new AbortController(); state.controller = controller;
   const previousRevision = state.store.revision || 0;
   try {
     const history = await request<SessionHistoryResponse>(sessionUrl(engineId, id), { signal: controller.signal });
     if (view !== state.view) return;
-    state.session = history.session;
+    const currentSnapshot = (state.store.revision || 0) === previousRevision;
+    if (!liveWhileReading || currentSnapshot) state.session = history.session;
     // Messages read from the desktop's own window (a cloud chat mode): say a partial read plainly.
     const page = history.session?.metadata?.readFromDesktop;
     if (typeof page === 'object' && page.total) notify(t('长对话只从桌面版读到了 {read} / {total} 条消息', { read: page.read, total: page.total }));
     if (!cached) state.store.load(history);
-    else if ((state.store.revision || 0) === previousRevision) {
-      state.store.reconcile(history); state.store.cursor = history.cursor || '';
-      if (history.activeTurn) state.store.restore(history.activeTurn);
+    else if (!liveWhileReading || currentSnapshot) {
+      // A ready frame knows the currently followed run, including that no run is active.
+      // Keep that newer observation while still importing the desktop's historical turns.
+      const snapshot = latestReady ? { ...history, activeTurn: latestReady.activeTurn } : history;
+      state.store.reconcile(snapshot);
+      if (!liveWhileReading) state.store.cursor = history.cursor || '';
+      if (snapshot.activeTurn) state.store.restore(snapshot.activeTurn);
     }
-    if (!cached) subscribe(view);
-  } catch (err) { if (view === state.view && errorName(err) !== 'AbortError') notify(`${t('读取失败：')}${messageOf(err)}`); }
+    if (!liveWhileReading) subscribe(view);
+  } catch (err) {
+    if (view !== state.view || !pageActive || errorName(err) === 'AbortError') return;
+    notify(`${t('读取失败：')}${messageOf(err)}`);
+    const status = get(err, 'status');
+    if (typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429) return;
+    if (!state.stream) subscribe(view);
+    // HTTP history and SSE are separate requests. An open stream cannot replace missing history.
+    recoverHistory = () => {
+      if (view === state.view && pageActive) void selectSession(id, { engineId, force: true, route: false, retryDelay: Math.min(30000, retryDelay * 2) });
+    };
+    historyRetry = setTimeout(recoverHistory, retryDelay);
+  }
   finally { if (view === state.view) { state.loading = false; state.refreshing = false; markCurrentRead(); renderDock(); renderHeader(); renderSessionList(); renderConversation(); } }
 }
 function historyPush(route: string): void { window.history.pushState(null, '', route); }
@@ -1480,9 +1547,29 @@ if (!/Mac|iPhone|iPad/.test(navigator.platform)) {
   for (const kbd of document.querySelectorAll<HTMLElement>('kbd[data-keys]')) kbd.textContent = (kbd.dataset.keys || '').replace('mod', 'Ctrl').replace('shift', 'Shift');
 }
 window.addEventListener('popstate', followRoute);
-window.addEventListener('pageshow', event => { if (event.persisted) { connectOverview(); if (state.session) selectSession(state.session.id, { force: true, route: false }); loadUsage(); } });
-window.addEventListener('pagehide', () => { saveDraft(); closeStream(); state.overview?.close(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { markCurrentRead(); renderDock(); renderSessionList(); loadUsage(); refreshSoon(); void loadVoice(); } });
+function wakeStreams(): void {
+  if (!pageActive) return;
+  state.overview?.wake();
+  if (recoverHistory) recoverHistory(); else state.stream?.wake();
+}
+window.addEventListener('online', wakeStreams);
+window.addEventListener('pageshow', event => {
+  pageActive = true;
+  if (event.persisted && state.ready) {
+    connectOverview(); void syncEngines().catch(() => {});
+    if (state.session) void selectSession(state.session.id, { force: true, route: false });
+    else if (location.hash.includes('/')) void followRoute();
+    void loadUsage();
+  }
+});
+window.addEventListener('pagehide', () => {
+  pageActive = false; saveDraft(); ++state.view; state.controller?.abort();
+  closeStream(); state.overview?.close(); state.overview = null; overviewInterrupted = false;
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !pageActive) return;
+  wakeStreams(); markCurrentRead(); renderDock(); renderSessionList(); loadUsage(); refreshSoon(); void loadVoice();
+});
 matchMedia('(max-width:767px)').addEventListener('change', () => { document.body.classList.remove('sidebar-open', 'sidebar-hidden'); $('sidebar-scrim').hidden = true; $('workspace').inert = false; const bar = find(document, '.control-bar'); if (bar) bar.inert = false; $('sidebar').inert = matchMedia('(max-width:767px)').matches; });
 
 // The "+" after the dock: a prompt anyone can give their own desktop AI so it joins this

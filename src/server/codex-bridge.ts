@@ -4,7 +4,7 @@
 // differently reads as nothing, as optional chaining did.
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import readline from 'node:readline';
+import { BoundedLines, MAX_RPC_LINE_BYTES } from './services/bounded-lines.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -109,7 +109,6 @@ class CodexBridge extends EventEmitter {
   starting: Promise<void> | null;
   stopping: boolean;
   proc: ChildProcessWithoutNullStreams | null;
-  rl: readline.Interface | null;
   reqId: number;
   pending: Map<number, Reply>;
   followMs: number;
@@ -130,7 +129,6 @@ class CodexBridge extends EventEmitter {
     this.starting = null;
     this.stopping = false;
     this.proc = null;
-    this.rl = null;
     this.reqId = 1;
     this.pending = new Map();
     this.followMs = 800; // how often a running turn's record is read (shortened in tests)
@@ -150,32 +148,65 @@ class CodexBridge extends EventEmitter {
         stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'], windowsHide: true,
       });
       const proc = spawn(cmd, cmdArgs, cmdOpts);
-      this.proc = proc;
-      proc.on('error', err => this.failPending(err));
-      proc.on('exit', code => {
-        this.isReady = false; this.proc = null;
-        this.failPending(new Error(`Codex app-server exited (${code})`));
-      });
-      proc.stderr.on('data', () => {});
-      proc.stdin.on('error', err => this.failPending(err));
-      this.rl = readline.createInterface({ input: proc.stdout });
-      this.rl.on('line', line => { try { this.handleMessage(parseJson(line)); } catch {} });
-      await this.send('initialize', {
-        clientInfo: { name: 'agent-frontdesk', version: '2.0.0' },
-        capabilities: { experimentalApi: true }
-      });
-      proc.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n');
-      this.isReady = true;
+      this.attachAppServer(proc);
+      try {
+        await this.send('initialize', {
+          clientInfo: { name: 'agent-frontdesk', version: '2.0.0' },
+          capabilities: { experimentalApi: true }
+        });
+        if (this.proc !== proc) throw new Error('Codex app-server disconnected');
+        proc.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n');
+        this.isReady = true;
+      } catch (err) {
+        this.disconnectAppServer(proc, new Error(messageOf(err)));
+        throw err;
+      }
     })();
     try { await this.starting; }
-    catch (err) { this.proc?.kill(); this.proc = null; throw err; }
     finally { this.starting = null; }
+  }
+
+  attachAppServer(proc: ChildProcessWithoutNullStreams): void {
+    this.proc = proc;
+    const lines = new BoundedLines(MAX_RPC_LINE_BYTES, true);
+    const receive = (line: string) => {
+      try { this.handleMessage(parseJson(line)); } catch { /* Not an RPC message. */ }
+    };
+    const fail = (err: Error) => this.disconnectAppServer(proc, err);
+    proc.stderr.resume();
+    proc.on('error', fail);
+    proc.stderr.on('error', fail);
+    proc.stdin.on('error', fail);
+    proc.stdout.on('error', fail);
+    proc.stdout.on('data', (chunk: Buffer) => {
+      if (this.proc !== proc) return;
+      for (const line of lines.write(chunk)) if (typeof line === 'string') receive(line);
+    });
+    proc.stdout.on('end', () => {
+      if (this.proc !== proc) return;
+      const last = lines.finish();
+      if (last !== undefined) receive(last);
+      fail(new Error('Codex app-server stdout closed'));
+    });
+    // close follows the last stdout bytes; exit may precede a valid final reply.
+    proc.on('close', code => {
+      if (this.proc !== proc) return;
+      this.failPending(new Error(`Codex app-server exited (${code})`));
+      this.proc = null;
+    });
+  }
+
+  private disconnectAppServer(proc: ChildProcessWithoutNullStreams, err: Error): void {
+    if (this.proc !== proc) return;
+    this.proc = null;
+    this.failPending(err);
+    if (!proc.killed) proc.kill();
   }
 
   failPending(err: Error): void {
     Object.assign(err, { transport: true });
     this.isReady = false;
-    for (const resolve of this.pending.values()) resolve({ error: { message: err.message } });
+    for (const resolve of this.pending.values()) resolve(err);
     this.pending.clear();
   }
 
@@ -183,7 +214,7 @@ class CodexBridge extends EventEmitter {
     this.stopping = true;
     for (const emitter of this.starts.values()) emitter.emit('interrupt');
     this.failPending(new Error('Bridge stopped'));
-    this.rl?.close(); this.proc?.kill();
+    this.proc?.kill(); this.proc = null;
   }
 
   // One JSON-RPC request to the app-server; answers its whole response message.
@@ -203,6 +234,7 @@ class CodexBridge extends EventEmitter {
 
       this.pending.set(id, (msg) => {
         clearTimeout(timer);
+        if (msg instanceof Error) { reject(msg); return; }
         const error = get(msg, 'error');
         if (error) {
           reject(new Error(text(get(error, 'message')) || JSON.stringify(error)));

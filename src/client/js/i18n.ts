@@ -98,7 +98,7 @@ const EN: Record<string, string> = {
   '和 {name} 开始新聊天': 'New chat with {name}', '在输入框下面选好项目，发出第一条消息，聊天就建好了。': 'Choose a project below, then send your first message.',
   '发出第一条消息，聊天就建好了。': 'Send a message to get started.', '从一条消息开始': 'Start with a message',
   '说说你想完成的事。回复、执行进度和产物都会留在这里。': 'Describe what you need. Replies, progress, and files will show up here.', '文件编辑留在原工作区，聊天负责调度与交付': 'Edits happen in the project folder. This chat runs the work.',
-  '连接暂时中断，正在重连…': 'Connection lost. Reconnecting…', '读取失败：': "Couldn't load this chat: ", '读取会话失败：': "Couldn't load chats: ", '无法连接工作台：': "Can't reach Frontdesk: ",
+  '总览连接暂时中断，正在重连…': 'Overview disconnected. Reconnecting…', '连接暂时中断，正在重连…': 'Connection lost. Reconnecting…', '读取失败：': "Couldn't load this chat: ", '读取会话失败：': "Couldn't load chats: ", '无法连接工作台：': "Can't reach Frontdesk: ",
   '服务暂时不可用，恢复后刷新页面继续': 'Frontdesk is unavailable. Refresh once it is back up.',
   '工作台没有在跟踪这一轮了（例如服务重启过），结果以桌面版的记录为准': 'Frontdesk lost track of this turn (it may have restarted). Check the desktop app for the result.',
   '在 Finder 中显示': 'Show in Finder', '在资源管理器中显示': 'Show in File Explorer', '在文件管理器中显示': 'Show in file manager', '在 {name} 中打开': 'Open in {name}', '文件操作': 'File actions',

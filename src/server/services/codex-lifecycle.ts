@@ -1,5 +1,5 @@
 import fs from 'node:fs/promises';
-import { StringDecoder } from 'node:string_decoder';
+import { MAX_LOG_LINE_BYTES } from './bounded-lines.js';
 import { createHash } from 'node:crypto';
 import { bag, get, list, parseJson } from '../../shared/guards.js';
 import type { TimeValue } from '../../shared/contract.js';
@@ -10,7 +10,7 @@ export interface LifecycleTurn { id: string; status: string; statusEvidence: str
 /** Something the assistant said, from the log: public text only. */
 export interface LifecycleMessage { id: string; turnId: string | null; preview: string; phase: string; at: number }
 export interface LifecycleEntry {
-  offset: number; buffer: string; decoder: StringDecoder; turns: Map<string, LifecycleTurn>; messages: LifecycleMessage[];
+  offset: number; lineStart: number; turns: Map<string, LifecycleTurn>; messages: LifecycleMessage[];
   currentTurnId: string | null; latest: LifecycleTurn | null; cwd: string; pendingRead?: Promise<void> | null;
 }
 
@@ -18,6 +18,8 @@ export interface LifecycleEntry {
 // turn. The append-only task lifecycle is the authority for those conversations.
 class CodexLifecycle {
   files: Map<string, LifecycleEntry>; maxFiles: number;
+  private activeReads = 0;
+  private waitingReads: Array<() => void> = [];
   constructor({ maxFiles = 64 }: { maxFiles?: number } = {}) { this.files = new Map(); this.maxFiles = maxFiles; }
   async read(file: string | null | undefined): Promise<Pick<LifecycleEntry, 'turns' | 'messages'> & Partial<LifecycleEntry>> {
     if (!file) return { turns: new Map(), messages: [] };
@@ -28,29 +30,62 @@ class CodexLifecycle {
     await entry.pendingRead;
     return entry;
   }
-  fresh(): LifecycleEntry { return { offset: 0, buffer: '', decoder: new StringDecoder('utf8'), turns: new Map(), messages: [], currentTurnId: null, latest: null, cwd: '' }; }
+  fresh(): LifecycleEntry { return { offset: 0, lineStart: 0, turns: new Map(), messages: [], currentTurnId: null, latest: null, cwd: '' }; }
   async update(file: string, entry: LifecycleEntry): Promise<void> {
+    // listThreads may ask for every indexed log at once. Keep active file buffers bounded too.
+    if (this.activeReads < 4) this.activeReads++;
+    else await new Promise<void>(resume => this.waitingReads.push(resume));
     let handle: fs.FileHandle | undefined;
     try {
       const size = (await fs.stat(file)).size;
       if (size < entry.offset) Object.assign(entry, this.fresh());
       if (size === entry.offset) return;
       handle = await fs.open(file, 'r');
+      const bytes = Buffer.alloc(Math.min(65536, size - entry.offset));
       while (entry.offset < size) {
-        const bytes = Buffer.alloc(Math.min(65536, size - entry.offset));
-        const read = await handle.read(bytes, 0, bytes.length, entry.offset);
-        if (!read.bytesRead) break;
-        entry.offset += read.bytesRead;
-        entry.buffer += entry.decoder.write(bytes.subarray(0, read.bytesRead));
-        let index;
-        while ((index = entry.buffer.indexOf('\n')) >= 0) {
-          const line = entry.buffer.slice(0, index); entry.buffer = entry.buffer.slice(index + 1);
-          let record: unknown; try { record = parseJson(line); } catch { continue; }
-          this.record(entry, record);
+        const start = entry.offset;
+        const { bytesRead } = await handle.read(bytes, 0, Math.min(bytes.length, size - start), start);
+        if (!bytesRead) break;
+        const chunk = bytes.subarray(0, bytesRead);
+        for (let at = chunk.indexOf(10); at >= 0; at = chunk.indexOf(10, at + 1)) {
+          // Unfinished lines stay in the desktop file, even across polls. Read a spanning line
+          // only when its terminator and exact bounded byte length are known.
+          const length = start + at - entry.lineStart;
+          if (length <= MAX_LOG_LINE_BYTES) {
+            const line = entry.lineStart >= start ? chunk.toString('utf8', entry.lineStart - start, at)
+              : await this.readLine(handle, entry.lineStart, length);
+            if (line) {
+              let record: unknown;
+              try { record = parseJson(line); } catch { /* Ignore malformed records. */ }
+              if (record !== undefined) this.record(entry, record);
+            }
+          } else {
+            // The missing record may have changed turns. Only explicit ids are reliable now.
+            entry.currentTurnId = null;
+          }
+          entry.lineStart = start + at + 1;
+          entry.offset = entry.lineStart;
         }
+        entry.offset = start + bytesRead;
       }
     } catch { /* Missing/inaccessible logs are unknown, never a fabricated terminal state. */ }
-    finally { await handle?.close(); }
+    finally {
+      try { await handle?.close(); }
+      finally {
+        const next = this.waitingReads.shift();
+        if (next) next();
+        else this.activeReads--;
+      }
+    }
+  }
+  private async readLine(handle: fs.FileHandle, start: number, length: number): Promise<string> {
+    const line = Buffer.allocUnsafe(length);
+    for (let used = 0; used < length;) {
+      const { bytesRead } = await handle.read(line, used, length - used, start + used);
+      if (!bytesRead) return '';
+      used += bytesRead;
+    }
+    return line.toString('utf8');
   }
   // One log record (JSON of unknown shape): only the lifecycle events and public assistant text are read.
   record(entry: LifecycleEntry, record: unknown): void {

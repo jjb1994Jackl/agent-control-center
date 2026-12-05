@@ -5,7 +5,7 @@ import { messageOf } from '../../shared/guards.js';
 import { dictationOrder } from '../../shared/dictation.js';
 
 export interface Transcript { text: string; final: boolean; error: string }
-interface DictationSession { id: string; engine: string; text: string; final: boolean; error: string; listeners: Set<(snapshot: Transcript) => void>; touched: number; stream: DictationStream | null; timer?: ReturnType<typeof setInterval> }
+interface DictationSession { id: string; engine: string; text: string; final: boolean; error: string; listeners: Set<(snapshot: Transcript) => void>; touched: number; stream: DictationStream | null; timer?: ReturnType<typeof setInterval>; dropTimer?: ReturnType<typeof setTimeout> }
 
 /** No speech service could start: `skipped` says why each one could not. */
 export const NO_VOICE = '没有可用的语音识别';
@@ -61,19 +61,34 @@ class DictationService {
     for (const engineId of order) {
       const engine = providers.find(item => item.id === engineId);
       if (!engine?.dictate) continue;
+      session.engine = engine.id;
       const check = await this.readiness(engine, { fresh: true });
+      this.get(id); // May have been cancelled while checking the provider.
       if (!check.ready) { skipped.push({ engine: engine.id, label: engine.label, reason: check.reason || '' }); continue; }
       // What a service that failed to start reports afterwards is not this session's.
-      const mine = () => session.engine === engine.id;
+      const mine = () => this.sessions.get(id) === session && session.engine === engine.id && !session.final;
       try {
-        session.engine = engine.id;
-        session.stream = await engine.dictate({
+        const stream = await engine.dictate({
           language,
           onText: text => { if (mine()) { session.text = text; publish(); } },
           onError: message => { if (mine()) { session.error = String(message || '语音识别失败'); publish(); } },
-          onEnd: () => { if (mine()) { session.final = true; publish(); setTimeout(() => this.drop(id), 5000).unref?.(); } },
+          onEnd: () => {
+            if (!mine()) return;
+            session.final = true;
+            session.dropTimer = setTimeout(() => this.drop(id), 5000);
+            session.dropTimer.unref?.();
+            publish();
+          },
         });
+        if (!this.sessions.has(id)) {
+          stream.cancel();
+          throw Object.assign(new Error('听写已结束'), { status: 404 });
+        }
+        session.stream = stream;
       } catch (err) {
+        if (!this.sessions.has(id)) throw err;
+        clearTimeout(session.dropTimer);
+        session.final = false;
         session.engine = ''; session.error = ''; session.text = '';
         this.checks.delete(engine.id);
         skipped.push({ engine: engine.id, label: engine.label, reason: messageOf(err) || '语音识别失败' });
@@ -102,10 +117,34 @@ class DictationService {
   audio(id: string, chunk: Uint8Array): void { this.streamOf(id).send(chunk); }
   finish(id: string): void { this.streamOf(id).finish(); }
   streamOf(id: string): DictationStream { const stream = this.get(id).stream; if (!stream) throw new TypeError('Cannot read properties of null'); return stream; }
-  cancel(id: string): void { const session = this.sessions.get(id); if (!session) return; session.stream?.cancel(); session.final = true; this.drop(id); }
-  drop(id: string): void { const session = this.sessions.get(id); if (!session) return; clearInterval(session.timer); session.listeners.clear(); this.sessions.delete(id); }
+  cancel(id: string): void {
+    const session = this.sessions.get(id);
+    if (!session) return;
+    const notify = !session.final;
+    session.final = true;
+    try {
+      if (notify) for (const listener of session.listeners) listener(this.snapshot(session));
+    } finally {
+      this.drop(id);
+      session.stream?.cancel();
+    }
+  }
+  drop(id: string): void {
+    const session = this.sessions.get(id);
+    if (!session) return;
+    clearInterval(session.timer);
+    clearTimeout(session.dropTimer);
+    session.listeners.clear();
+    this.sessions.delete(id);
+  }
   /** An engine has left the console: what it was transcribing ends, and its last check is forgotten. */
-  release(engine: string): void { this.checks.delete(engine); for (const session of [...this.sessions.values()]) if (session.engine === engine) this.cancel(session.id); }
-  dispose(): void { for (const id of [...this.sessions.keys()]) this.cancel(id); }
+  release(engine: string): void { this.checks.delete(engine); this.cancelSessions(engine); }
+  dispose(): void { this.cancelSessions(); }
+  private cancelSessions(engine?: string): void {
+    for (const session of [...this.sessions.values()]) {
+      if (engine && session.engine !== engine) continue;
+      try { this.cancel(session.id); } catch (err) { console.error('Dictation cleanup failed', err); }
+    }
+  }
 }
 export { DictationService };

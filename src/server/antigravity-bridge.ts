@@ -12,7 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import readline from 'node:readline';
+import { BoundedLines, MAX_LOG_LINE_BYTES, SKIPPED_LINE } from './services/bounded-lines.js';
 import { execFile, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import EventEmitter from 'node:events';
@@ -447,8 +447,17 @@ class AntigravityBridge extends EventEmitter {
   }
 
   async parseTranscript(file: string): Promise<ParsedHistory> {
-    const lines = readline.createInterface({ input: fs.createReadStream(file), crlfDelay: Infinity });
-    const records = (async function* () { for await (const line of lines) { if (!line.trim()) continue; try { yield parseJson(line); } catch {} } })();
+    const records = (async function* () {
+      const lines = new BoundedLines(MAX_LOG_LINE_BYTES, true);
+      for await (const chunk of fs.createReadStream(file)) {
+        for (const line of lines.write(chunk as Buffer)) {
+          if (line === SKIPPED_LINE) { yield line; continue; }
+          try { if (line.trim()) yield parseJson(line); } catch { /* Ignore malformed transcript records. */ }
+        }
+      }
+      const last = lines.finish();
+      try { if (last?.trim()) yield parseJson(last); } catch { /* Incomplete trailing record. */ }
+    })();
     return this.parseRecords(records, path.basename(path.resolve(file, '../../..')));
   }
 
@@ -456,6 +465,7 @@ class AntigravityBridge extends EventEmitter {
   async parseRecords(records: AsyncIterable<unknown>, conversationId = ''): Promise<ParsedHistory> {
     const turns: UnifiedTurn[] = [];
     let turn: UnifiedTurn | null = null, model = '', modelId: unknown = '', pending: UnifiedStep[] = [], since: unknown = null, failure: unknown = null;
+    let orderedResults = true;
     const said = new Map<string, unknown>();
     const close = () => {
       if (!turn) return;
@@ -476,8 +486,10 @@ class AntigravityBridge extends EventEmitter {
       turns.push(turn); turn = null; pending = []; since = null; failure = null; said.clear();
     };
     for await (const record of records) {
+      if (record === SKIPPED_LINE) { orderedResults = false; continue; }
       const type = get(record, 'type'), content = get(record, 'content'), stepIndex = get(record, 'step_index');
       if (type === 'USER_INPUT') {
+        orderedResults = true;
         const change = typeof content === 'string' && content.match(/Model Selection`?\s+from\s+.+?\s+to\s+(.*?)\.\s+No need/i);
         if (change) model = (change[1] || '').trim();
         close();
@@ -533,7 +545,7 @@ class AntigravityBridge extends EventEmitter {
         const status = get(record, 'status'), callId = get(record, 'tool_call_id');
         if (status === 'RUNNING') continue;
         // The language server names the call a result answers; the transcript lists them in order.
-        const at = callId ? pending.findIndex(step => step.id === callId) : 0;
+        const at = callId ? pending.findIndex(step => step.id === callId) : orderedResults ? 0 : -1;
         if (at < 0) continue;
         const [step] = pending.splice(at, 1);
         if (!step) continue;
@@ -923,10 +935,12 @@ class AntigravityBridge extends EventEmitter {
     let stopped = false, received = false, checking = false, polling = false, idleChecks = 0, missing = 0, failure = '';
     // `said`: the replies whose record has come; a reply being written is shown until then.
     const pending: string[] = [], said = new Set<string>(), started = Date.now();
+    let orderedResults = true;
     const cleanup = () => { stopped = true; tailer?.close(); clearInterval(checker); clearInterval(poller); this.stopping.delete(conversationId); for (const id of waiting.values()) this.asks.delete(id); if (this.activeWatchers.get(conversationId)?.emitter === emitter) this.activeWatchers.delete(conversationId); };
     const onRecord = (record: unknown) => {
       idleChecks = 0;
       const type = get(record, 'type'), stepIndex = get(record, 'step_index');
+      if (type === 'USER_INPUT' && !orderedResults) { pending.length = 0; orderedResults = true; }
       if (type === 'PLANNER_RESPONSE') {
         received = true; failure = '';
         if (get(record, 'thinking')) emitter.emit('delta', { type: 'reasoning', itemId: 'thinking' });
@@ -942,13 +956,16 @@ class AntigravityBridge extends EventEmitter {
         }
       } else if (type === 'GENERIC' && get(record, 'status') !== 'RUNNING' && pending.length) {
         const callId = get(record, 'tool_call_id');
-        const at = callId ? pending.findIndex(id => id === callId) : 0;
+        const at = callId ? pending.findIndex(id => id === callId) : orderedResults ? 0 : -1;
         if (at >= 0) emitter.emit('delta', { type: 'tool_result', id: pending.splice(at, 1)[0], output: toolOutput(get(record, 'content')), isError: get(record, 'status') === 'ERROR' });
       } else if (type === 'ERROR_MESSAGE') {
         failure = String(get(record, 'content') || get(record, 'error') || '').replace(/^Error:\s*/, '');
       }
     };
-    const tailer = file ? tailJsonl(file, offset, onRecord, { onError: err => { cleanup(); emitter.emit('error', errorOf(err)); } }) : null;
+    const tailer = file ? tailJsonl(file, offset, onRecord, {
+      onSkip: () => { orderedResults = false; },
+      onError: err => { cleanup(); emitter.emit('error', errorOf(err)); },
+    }) : null;
     // The language server's steps since the message: the ones that settled (they are the
     // records when there is no file), the ones waiting on the person, which become cards, and a
     // reply still being written, whose text so far is shown until its record has it (`said`).

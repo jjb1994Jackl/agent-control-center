@@ -15,6 +15,9 @@ import { ActivityFeed } from './services/activity-feed.js';
 import { UsageService } from './services/usage-service.js';
 import { SessionObserver } from './services/session-observer.js';
 import { DictationService } from './services/dictation.js';
+import { EventStream } from './services/event-stream.js';
+import { manageHttpServers } from './services/http-shutdown.js';
+import { createServer } from 'node:http';
 import { presentHistory } from './core/presentation.js';
 import { AttachmentStore, ATTACHMENTS_ONLY_PROMPT, isUploadError } from './core/attachments.js';
 import { previewFile, resolveFile } from './services/file-preview.js';
@@ -50,15 +53,23 @@ async function createApp({ config = loadConfig(), host: given, hub = new EventHu
   const drafts = new Map<string, Draft>();
   const activity = new ActivityFeed(host, hub, runs);
   const usage = new UsageService(host);
-  const streams = new Set<Response>();
+  const streams = new Set<EventStream>();
+  const streaming = (req: Request, res: Response) => {
+    const stream = new EventStream(req, res);
+    streams.add(stream);
+    stream.onClose(() => streams.delete(stream));
+    return stream;
+  };
   // The pages following the overview (told when the agents change), and each engine's open chat streams.
-  const overviews = new Set<Response>(), chatStreams = new Map<string, Set<Response>>();
+  const overviews = new Set<EventStream>(), chatStreams = new Map<string, Set<EventStream>>();
   const observer = new SessionObserver(host, hub, runs);
   const dictation = new DictationService(host, { preferred: config.dictationEngine });
+  let disposing: Promise<void> | undefined;
   const app = express();
   app.disable('x-powered-by');
   app.use((req,res,next)=>{
     if (!['127.0.0.1','localhost','[::1]'].includes(req.hostname)) return res.sendStatus(403);
+    if (disposing) return res.status(503).set('Connection', 'close').end();
     next();
   });
   // The console is a remote window: over a network its answers are mostly waiting for bytes (the
@@ -134,15 +145,11 @@ async function createApp({ config = loadConfig(), host: given, hub = new EventHu
     res.json({ ok: true });
   });
   app.get('/api/activity/events', (req, res) => {
-    res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-    res.flushHeaders(); streams.add(res);
-    const unsubscribe = activity.subscribe(snapshot => { if (!res.destroyed && !res.writableEnded) {
-      if (res.writableLength > 1024 * 1024) { res.end(); return; }
-      res.write(`event: activity\ndata: ${JSON.stringify(snapshot)}\n\n`);
-    } });
-    const timer = setInterval(() => res.write(': heartbeat\n\n'), 15000); timer.unref?.();
-    overviews.add(res);
-    res.on('close', () => { clearInterval(timer); unsubscribe(); streams.delete(res); overviews.delete(res); });
+    const stream = streaming(req, res);
+    if (!stream.open) return;
+    overviews.add(stream);
+    stream.onClose(() => overviews.delete(stream));
+    stream.onClose(activity.subscribe(snapshot => stream.send('activity', snapshot)));
   });
   // The agents switched on (`engines`) and every agent the console knows, on or off (`agents`).
   const manifest = async (): Promise<EnginesResponse> => {
@@ -154,7 +161,7 @@ async function createApp({ config = loadConfig(), host: given, hub = new EventHu
   const release = (engine: string) => {
     runs.release(engine); observer.release(engine); dictation.release(engine); usage.forget(engine);
     for (const key of [...drafts.keys()]) if (hub.owns(engine, key)) drafts.delete(key);
-    for (const res of chatStreams.get(engine) || []) res.end();
+    for (const stream of chatStreams.get(engine) || []) stream.end();
     chatStreams.delete(engine);
     hub.forget(engine); activity.forget(engine);
   };
@@ -164,7 +171,7 @@ async function createApp({ config = loadConfig(), host: given, hub = new EventHu
   // counts (`busy`); `force: true` goes ahead (the turn goes on in the desktop, the waiting
   // messages are dropped). Every open page is told, and the choice is kept for the next start.
   // Every page redraws its rail when the agents change: switched, renamed, reordered, a new face.
-  const agentsChanged = () => { for (const page of overviews) if (!page.destroyed && !page.writableEnded) page.write('event: engines\ndata: {}\n\n'); };
+  const agentsChanged = () => { for (const page of overviews) page.send('engines', {}); };
   // The rail's order: { order: [ids] }, the agents named first, the rest after in the plugins' order.
   app.put('/api/agents/order', async (req, res) => {
     looks.reorder(get(req.body, 'order'), new Set(host.plugins.keys()));
@@ -510,23 +517,20 @@ async function createApp({ config = loadConfig(), host: given, hub = new EventHu
     await runs.decide(req.params.engine, req.params.id, req.params.approvalId, get(req.body, 'decision')); res.json({ status: 'resolved' });
   });
   app.get('/api/sessions/:engine/:id/events', (req, res) => {
-    res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-    res.flushHeaders(); streams.add(res);
-    const send = (event: { id?: unknown; type?: unknown }) => {
-      if (res.writableEnded || res.destroyed) return;
-      if (res.writableLength > 1024 * 1024) { res.end(); return; }
-      res.write(`${event.id ? `id: ${event.id}\n` : ''}event: ${event.type === 'stream.reset' ? 'reset' : 'bridge'}\ndata: ${JSON.stringify(event)}\n\n`);
-    };
+    const stream = streaming(req, res);
+    if (!stream.open) return;
     const after: unknown = req.query['after'];
     // Node joins a repeated unknown header into one string; an array never arrives here.
     const cursor = str(req.headers['last-event-id']) || str(after);
-    const unsubscribe = hub.subscribe(req.params.engine, req.params.id, cursor, send);
-    const releaseObserver = observer.acquire(req.params.engine, req.params.id);
-    res.write(`event: ready\ndata: ${JSON.stringify({ cursor: hub.cursor(req.params.engine, req.params.id), activeTurn: runs.get(req.params.engine, req.params.id)?.run || null })}\n\n`);
-    const heartbeat = setInterval(() => res.write(': heartbeat\n\n'), 15000); heartbeat.unref?.();
-    const open = chatStreams.get(req.params.engine) || new Set<Response>();
-    chatStreams.set(req.params.engine, open.add(res));
-    res.on('close', () => { clearInterval(heartbeat); unsubscribe(); releaseObserver(); streams.delete(res); open.delete(res); });
+    const { engine, id } = req.params;
+    const open = chatStreams.get(engine) || new Set<EventStream>();
+    chatStreams.set(engine, open.add(stream));
+    stream.onClose(() => { open.delete(stream); if (!open.size) chatStreams.delete(engine); });
+    stream.onClose(hub.subscribe(engine, id, cursor, event =>
+      stream.send(event.type === 'stream.reset' ? 'reset' : 'bridge', event, event.id)));
+    if (!stream.open) return;
+    stream.onClose(observer.acquire(engine, id));
+    stream.send('ready', { cursor: hub.cursor(engine, id), activeTurn: runs.get(engine, id)?.run || null });
   });
   // Dictation: the browser streams 16 kHz PCM to an agent's own speech service. Any agent's can
   // serve any chat and none is required: the person's pick, the default (BRIDGE_DICTATION_ENGINE),
@@ -547,14 +551,12 @@ async function createApp({ config = loadConfig(), host: given, hub = new EventHu
   app.post('/api/dictation/:engine/:id/cancel', (req, res) => { dictation.cancel(req.params.id); res.status(204).end(); });
   app.get('/api/dictation/:engine/:id/events', (req, res) => {
     const session = dictation.get(req.params.id);
-    res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-    res.flushHeaders(); streams.add(res);
-    const unsubscribe = dictation.subscribe(session.id, snapshot => {
-      if (res.writableEnded) return;
-      res.write(`event: transcript\ndata: ${JSON.stringify(snapshot)}\n\n`);
-      if (snapshot.final) res.end();
-    });
-    res.on('close', () => { unsubscribe(); streams.delete(res); });
+    const stream = streaming(req, res);
+    if (!stream.open) return;
+    stream.onClose(dictation.subscribe(session.id, snapshot => {
+      stream.send('transcript', snapshot);
+      if (snapshot.final) stream.end();
+    }));
   });
   // Character art read from an installed desktop app (see src/server/services/app-assets.ts).
   app.get('/api/characters/:name', (req, res) => {
@@ -572,12 +574,50 @@ async function createApp({ config = loadConfig(), host: given, hub = new EventHu
     if (res.headersSent) return next(err);
     res.status(statusOf(err, isUploadError(err) ? 400 : 500)).json({ error: messageOf(err) || '服务异常' });
   });
-  return { app, host, hub, runs, activity, async dispose() { for (const res of streams) res.end(); tasks.close(); activity.dispose(); observer.dispose(); dictation.dispose(); runs.dispose(); await host.dispose(); } };
+  function dispose(): Promise<void> {
+    return disposing ??= Promise.resolve().then(async () => {
+      for (const stream of streams) stream.end();
+      const errors: unknown[] = [];
+      // Close subscriptions before the services they call into. A failed disposer must
+      // not strand the rest of the workers or the SQLite connection.
+      for (const release of [() => tasks.close(), () => activity.dispose(), () => observer.dispose(),
+        () => dictation.dispose(), () => runs.dispose(), () => host.dispose()]) {
+        try { await release(); } catch (err) { errors.push(err); }
+      }
+      if (errors.length) throw new AggregateError(errors, 'Could not dispose Agent Control Center');
+    });
+  }
+  return { app, host, hub, runs, activity, dispose };
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) createApp().then(context => {
+function startCli() {
   const config = loadConfig();
-  const server = context.app.listen(config.port, config.host, () => console.log(`Agent Control Center · http://127.0.0.1:${config.port}/tasks.html`));
-  const close = async () => { server.close(); await context.dispose(); };
-  process.once('SIGINT', close); process.once('SIGTERM', close);
-}).catch((err: unknown) => { console.error(messageOf(err)); process.exitCode = 1; });
+  const server = createServer();
+  const ready = createApp({ config });
+  const close = manageHttpServers([server], async () => (await ready).dispose());
+  let stopping = false;
+  function stop(code: number) {
+    if (stopping) return;
+    stopping = true;
+    // A plugin starting or disposing may never settle. Only the CLI owns this process.
+    const deadline = setTimeout(() => {
+      console.error('Agent Control Center shutdown timed out');
+      process.exit(1);
+    }, 5000);
+    close().then(() => { clearTimeout(deadline); process.exit(code); }, (err: unknown) => {
+      clearTimeout(deadline); console.error(messageOf(err)); process.exit(1);
+    });
+  }
+  const failed = (err: unknown) => { console.error(messageOf(err)); stop(1); };
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(signal, () => stop(0));
+  server.on('error', failed);
+  ready.then(context => {
+    if (stopping) return;
+    server.on('request', context.app);
+    server.listen(config.port, config.host, () => {
+      const address = server.address();
+      console.log(`Agent Control Center · http://127.0.0.1:${address && typeof address === 'object' ? address.port : config.port}/tasks.html`);
+    });
+  }).catch(failed);
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) startCli();
 export { createApp };

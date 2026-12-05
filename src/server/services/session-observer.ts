@@ -30,15 +30,18 @@ class SessionObserver {
         if (entry.stopped || entry.pending) return;
         if (this.runs.get(engine, id)) {
           entry.pending = true;
-          try { held(await this.host.get(engine).read(id)); } catch {} finally { entry.pending = false; }
+          try {
+            const history = await this.host.get(engine).read(id);
+            if (!entry.stopped) held(history);
+          } catch {} finally { entry.pending = false; }
           return;
         }
         entry.pending = true;
         try {
           const history = await this.host.get(engine).read(id);
+          if (entry.stopped || this.runs.get(engine, id)) return;
           entry.held = JSON.stringify(history?.session?.metadata?.desktopQueue || []);
           const snapshot = presentHistory(history);
-          if (entry.stopped || this.runs.get(engine, id)) return;
           const messages = snapshot.turns.flatMap(turn => turn.messages || []).filter(message => message.text && message.phase !== 'analysis');
           if (entry.digest) for (const message of messages) if (!entry.messages.has(message.id)) this.hub.publish(engine, id, null, 'assistant.notice', { id: message.id, preview: message.text.replace(/\s+/g, ' ').slice(0, 200), phase: message.phase, at: message.at });
           entry.messages = new Set(messages.map(message => message.id));
