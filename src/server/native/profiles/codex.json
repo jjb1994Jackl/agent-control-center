@@ -78,12 +78,22 @@
     "newChat": [
       {
         "role": "AXButton",
-        "class": "sidebar-item",
+        "keys": "Meta+n",
         "inside": "sidebarHeader"
       },
       {
         "role": "AXButton",
         "name": "New chat",
+        "inside": "sidebarHeader"
+      },
+      {
+        "role": "AXButton",
+        "name": "新聊天",
+        "inside": "sidebarHeader"
+      },
+      {
+        "role": "AXButton",
+        "name": "新對話",
         "inside": "sidebarHeader"
       }
     ],

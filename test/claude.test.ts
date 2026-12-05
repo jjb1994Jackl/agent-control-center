@@ -1304,6 +1304,13 @@ test('controls are found by what the desktop\'s language does not change, their 
   }
   const codex = profile('codex').locators;
   for (const key of ['newChat', 'noProject']) assert.ok(!worded(must(waysOf(codex[key])[0])), `codex.${key}`);
+  // Search and New chat both occupy a sidebar-item slot. Every new-chat locator
+  // must identify the action itself, independent of which button appears first.
+  const newChat = waysOf(codex.newChat);
+  assert.ok(newChat.every(way => way.inside === 'sidebarHeader' && (way.keys === 'Meta+n' || typeof way.name === 'string')));
+  for (const label of ['New chat', '新聊天', '新對話']) {
+    assert.ok(newChat.some(way => way.name === label));
+  }
   // Codex's Send shares its place and its classes with the voice button: only its name tells them apart.
   assert.deepEqual(waysOf(codex.send), [{ role: 'AXButton', name: 'Send' }]);
   // The driver: several ways per control, the value after a button's colon in any language, and

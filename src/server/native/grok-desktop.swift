@@ -18,7 +18,9 @@ func grokWithinClass(_ e: AXUIElement, _ target: String) -> Bool {
 func grokSidebarRows() -> [(row: AXUIElement, title: String)] {
   guard let side = find("grokSidebar") else { return [] }
   return within(side, { role($0) == "AXButton" }).compactMap { row in
-    guard let label = within(row, { role($0) == "AXStaticText" }).first.map(grokText), !label.isEmpty else { return nil }
+    // A newly created, empty group has an accessible button name but no text children.
+    let label = within(row, { role($0) == "AXStaticText" }).first.map(grokText) ?? name(row).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !label.isEmpty else { return nil }
     return (row, label)
   }
 }
@@ -33,7 +35,33 @@ func grokChatDrawn(_ title: String) -> Bool {
   }
   return false
 }
+func grokEnsureSidebar() -> Bool {
+  if find("grokSidebar") != nil { return true }
+  if let close = find("grokSettingsClose") {
+    _ = act(close, kAXPressAction as String)
+    if until(1.2, { find("grokSidebar") != nil }) { return true }
+  }
+  let windows = attr(appRoot, "AXWindows") as? [AXUIElement] ?? []
+  if windows.isEmpty, let bundleURL = app.bundleURL {
+    let cfg = NSWorkspace.OpenConfiguration()
+    cfg.activates = false
+    NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg, completionHandler: nil)
+    if until(1.8, { find("grokSidebar") != nil }) { return true }
+  }
+  if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != app.processIdentifier, beforeExit == nil {
+    beforeExit = { front.activate(options: []); return nil }
+  }
+  app.activate(options: [.activateIgnoringOtherApps])
+  for win in (attr(appRoot, "AXWindows") as? [AXUIElement] ?? []) {
+    if attr(win, "AXMinimized") as? Bool == true {
+      AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+    }
+  }
+  stale()
+  return until(1.8, { find("grokSidebar") != nil })
+}
 func grokOpen(_ title: String, activate: Bool) -> Bool {
+  if activate { _ = grokEnsureSidebar() }
   let matches = grokSidebarRows().filter { $0.title == title }
   guard matches.count == 1, let match = matches.first else { return false }
   if grokChatDrawn(title) { return true }
@@ -47,11 +75,36 @@ func grokIsWorkingText(_ text: String) -> Bool {
   if settings("workingLabels").contains(lower) { return true }
   return lower.count <= 80 && settings("workingSuffixes").contains { lower.count > $0.count && lower.hasSuffix($0) }
 }
-func grokClearOwnDraft(_ expected: String, _ normalize: (String) -> String) {
+func grokNormalize(_ text: String) -> String {
+  let invisible: Set<Character> = ["\u{200B}", "\u{200C}", "\u{200D}", "\u{FEFF}", "\u{00AD}"]
+  let cleaned = String(text.filter { !invisible.contains($0) })
+  return cleaned.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+}
+func grokComposerMatches(_ expected: String) -> Bool {
+  guard let editor = find("grokComposer") else { return false }
+  return grokNormalize(value(editor)) == expected
+}
+func grokSendButton(_ title: String) -> AXUIElement? {
+  if let btn = find("grokSend"), (attr(btn, "AXEnabled") as? Bool ?? true) { return btn }
+  if let pane = grokChatPane(title) {
+    let labels = Set(settings("sendButtons"))
+    let hits = within(pane) { role($0) == "AXButton" && labels.contains(name($0)) && (attr($0, "AXEnabled") as? Bool ?? true) }
+    if hits.count == 1 { return hits.first }
+  }
+  return nil
+}
+func grokClearOwnDraft(_ expected: String) {
   guard let editor = find("grokComposer"), holdsText(editor) else { return }
-  let current = normalize(value(editor))
+  let current = grokNormalize(value(editor))
   if current == expected || expected.hasPrefix(current) {
     setValue(editor, "")
+    wait(0.15)
+    if let again = find("grokComposer"), holdsText(again) {
+      let leftover = grokNormalize(value(again))
+      if leftover == expected || expected.hasPrefix(leftover) {
+        insert(again, "")
+      }
+    }
   }
 }
 func grokOffline() -> Bool {
@@ -160,7 +213,7 @@ func grokOpenSettings() {
 
 switch args.first {
 case "list-chats":
-  guard find("grokSidebar") != nil else { fail("no_sidebar", "Grok 的会话列表未打开") }
+  guard grokEnsureSidebar() else { fail("no_sidebar", "Grok 的会话列表未打开") }
   let chats = grokSidebarRows()
   out(["ok": true, "chats": chats.map { $0.title }, "pinned": chats.filter { grokWithinClass($0.row, "sand-pinned-grid") }.map { $0.title }])
 case "grok-chat-read", "grok-chat-peek":
@@ -194,19 +247,51 @@ case "grok-chat-send":
   guard let box = find("grokComposer"), !holdsText(box) else {
     fail("draft_exists", "Grok 原应用有未发送的草稿，消息未发出")
   }
-  let normalize: (String) -> String = { $0.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") }
-  let expected = normalize(input.prompt)
-  let before = grokChatMessages().filter { $0["user"] as? Bool == true && normalize($0["text"] as? String ?? "") == expected }.count
+  anchor = box
+  let expected = grokNormalize(input.prompt)
+  let before = grokChatMessages().filter { $0["user"] as? Bool == true && grokNormalize($0["text"] as? String ?? "") == expected }.count
+  let ready: () -> Bool = { grokComposerMatches(expected) && grokSendButton(input.title) != nil }
   insert(box, input.prompt)
-  if !until(1, { find("grokComposer").map { normalize(value($0)) == expected } == true && find("grokSend") != nil }) {
-    if let editor = find("grokComposer"), !holdsText(editor) {
-      setValue(editor, input.prompt)
+  if !until(1.2, ready) {
+    if let editor = find("grokComposer") {
+      act(editor, "AXScrollToVisible")
+      stale()
+      if !grokComposerMatches(expected) {
+        setValue(editor, input.prompt)
+      } else {
+        focus(editor)
+      }
     }
   }
-  guard until(2, { find("grokComposer").map { normalize(value($0)) == expected } == true && find("grokSend") != nil }),
-        grokOpen(input.title, activate: false), !grokOffline(), let send = find("grokSend") else {
-    grokClearOwnDraft(expected, normalize)
-    fail("no_send", "无法确认 Grok 原应用的输入内容，消息未发出")
+  if !until(1.2, ready) {
+    // Electron/Chromium may defer React input & AX updates while Grok Bot sits unfocused in the background.
+    // Briefly raise Grok Bot only on this fallback path, then immediately restore the user's active app via beforeExit.
+    if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != app.processIdentifier {
+      beforeExit = { front.activate(options: []); return nil }
+    }
+    app.activate(options: [.activateIgnoringOtherApps])
+    wait(0.25)
+    if let editor = find("grokComposer") {
+      focus(editor)
+      if !grokComposerMatches(expected) {
+        insert(editor, input.prompt)
+        if !until(0.6, { grokComposerMatches(expected) }) { setValue(editor, input.prompt) }
+      }
+    }
+  }
+  guard until(1.8, ready),
+        grokOpen(input.title, activate: false), !grokOffline(), let send = grokSendButton(input.title) else {
+    let hasBox = find("grokComposer") != nil
+    let matched = grokComposerMatches(expected)
+    let hasSend = grokSendButton(input.title) != nil
+    let rawLen = find("grokComposer").map { grokNormalize(value($0)).count } ?? -1
+    grokClearOwnDraft(expected)
+    out([
+      "ok": false,
+      "code": "no_send",
+      "error": "无法确认 Grok 原应用的输入内容，消息未发出",
+      "diag": ["box": hasBox, "match": matched, "send": hasSend, "len": rawLen, "expected": expected.count, "onScreen": onScreen()],
+    ])
   }
   let pressed = act(send, kAXPressAction as String)
   guard pressed == .success else {
@@ -214,7 +299,7 @@ case "grok-chat-send":
   }
   let seen = until(4) {
     grokCurrent() == input.title && grokChatMessages().filter {
-      $0["user"] as? Bool == true && normalize($0["text"] as? String ?? "") == expected
+      $0["user"] as? Bool == true && grokNormalize($0["text"] as? String ?? "") == expected
     }.count > before
   }
   // Capture the new user message while the target is still confirmed, before another group can open.
